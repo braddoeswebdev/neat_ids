@@ -14,9 +14,9 @@ jobs:
     runs-on: ubuntu-latest
     strategy:
       matrix:
-        ruby: ['3.2', '3.3']
+        ruby: ['3.3', '3.4', '4.0']
         gemfile:
-          - rails_6
+          - rails_6_0
           - rails_6_1
           - rails_7_0
           - rails_7_1

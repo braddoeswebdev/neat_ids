@@ -3,6 +3,19 @@ require "neat_ids/engine"
 
 require "sqids"
 
+# The upstream sqids gem derives its max encodable number from `0.size`
+# (the machine word size). On 32-bit platforms (e.g. arm32) that yields
+# 2**30 - 1 = 1073741823, which is too small for the 32-bit integer chunks
+# used to encode UUIDs and breaks encoding on machines like the Raspberry Pi 2.
+# `max_value` only acts as an upper-bound guard in `Sqids#encode`; it does not
+# affect the encoding/decoding algorithm, so pinning it to a fixed constant is
+# safe and produces identical IDs on every platform.
+class Sqids
+  def self.max_value
+    9007199254740991 # 2**53 - 1, per the Sqids spec
+  end
+end
+
 module NeatIds
   class Error < StandardError; end
 
@@ -11,6 +24,7 @@ module NeatIds
   mattr_accessor :delimiter, default: "_"
   mattr_accessor :alphabet, default: "abcdefghijklmnopqrstuvwxyz1234567890"
   mattr_accessor :minimum_length, default: 24
+  mattr_accessor :salt, default: ""
 
   mattr_accessor :models, default: {}
 
@@ -19,6 +33,16 @@ module NeatIds
     models.fetch(prefix).find_by_neat_id(neat_id)
   rescue KeyError
     raise Error, "Unable to find model with prefix `#{prefix}`. Available prefixes are: #{models.keys.join(", ")}"
+  end
+
+  # Returns a decoded ID from a neat_id
+  def self.decode_neat_id(neat_id)
+    return neat_id if neat_id.nil? || neat_id.is_a?(Integer)
+    return neat_id unless models.keys.any? { |key| neat_id.to_s.start_with?("#{key}#{delimiter}") }
+
+    model_name, _ = split_id(neat_id)
+
+    models.fetch(model_name).decode_neat_id(neat_id)
   end
 
   # Splits a prefixed ID into its prefix and ID
@@ -62,6 +86,13 @@ module NeatIds
   module Attribute
     extend ActiveSupport::Concern
 
+    # Methods added to relations and has_many associations
+    module RelationMethods
+      def neat_ids
+        klass.neat_ids(pluck(:id))
+      end
+    end
+
     class_methods do
       def find_by_neat_id(id)
         find_by(id: _neat_id.decode(id))
@@ -85,6 +116,16 @@ module NeatIds
 
       def decode_neat_ids(ids)
         ids.map { |id| decode_neat_id(id) }
+      end
+
+      def relation
+        super.tap { |r| r.extend RelationMethods }
+      end
+
+      def has_many(*args, &block)
+        options = args.extract_options!
+        options[:extend] = Array(options[:extend]).push(RelationMethods)
+        super(*args, **options, &block)
       end
     end
 
@@ -112,12 +153,35 @@ module NeatIds
       end
 
       def relation
-        super.tap { |r| r.extend ClassMethods }
+        super.tap { |r| r.extend ClassMethods, Attribute::RelationMethods }
+      end
+
+      def belongs_to(*args, **options, &block)
+        association = super
+
+        name = args.first
+        reflection = association[name] || association[name.to_s]
+
+        return association if reflection.polymorphic?
+        return association if reflection.klass._neat_id.blank?
+
+        generated_association_methods.class_eval <<-CODE, __FILE__, __LINE__ + 1
+          def #{name}_neat_id
+            #{reflection.klass}._neat_id.encode(#{reflection.foreign_key})
+          end
+
+          def #{name}_neat_id=(neat_id)
+            decoded_id = #{reflection.klass}._neat_id.decode(neat_id, fallback: #{reflection.klass}._neat_id_fallback)
+            send("#{reflection.foreign_key}=", decoded_id)
+          end
+        CODE
+
+        association
       end
 
       def has_many(*args, &block)
         options = args.extract_options!
-        options[:extend] = Array(options[:extend]).push(ClassMethods)
+        options[:extend] = Array(options[:extend]).push(ClassMethods, Attribute::RelationMethods)
         super(*args, **options, &block)
       end
     end

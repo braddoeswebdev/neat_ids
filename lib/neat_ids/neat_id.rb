@@ -1,13 +1,14 @@
 module NeatIds
   class NeatId
-    attr_reader :sqids, :prefix
+    attr_reader :sqids, :prefix, :salt
 
     TOKEN = 123
 
-    def initialize(model, prefix, min_length: NeatIds.minimum_length, alphabet: NeatIds.alphabet, delimiter: NeatIds.delimiter, **options)
+    def initialize(model, prefix, min_length: NeatIds.minimum_length, alphabet: NeatIds.alphabet, delimiter: NeatIds.delimiter, salt: NeatIds.salt, **options)
       @prefix = prefix.to_s
       @delimiter = delimiter.to_s
-      @sqids = Sqids.new( min_length: min_length, alphabet: alphabet)
+      @salt = "#{model.table_name}#{salt}"
+      @sqids = Sqids.new(min_length: min_length, alphabet: shuffle_alphabet(alphabet))
     end
 
     def encode(id)
@@ -38,6 +39,24 @@ module NeatIds
 
     private
 
+    def shuffle_alphabet(alphabet)
+      chars = alphabet.chars
+      i = 0
+      p = 0
+      len = chars.length
+
+      salt_length = @salt.length
+      while i < len
+        v = salt_length.zero? ? 0 : @salt.getbyte(i % salt_length)
+        p += v
+        j = (v + p + i) % len
+        chars[i], chars[j] = chars[j], chars[i]
+        i += 1
+      end
+
+      chars.join
+    end
+
     def valid?(decoded_hashid)
       decoded_hashid.size >= 2 && decoded_hashid.first == TOKEN
     end
@@ -47,13 +66,13 @@ module NeatIds
     end
 
     def uuid_to_ints(uuid)
-      hex = uuid.delete('-')
+      hex = uuid.delete("-")
       [0, 8, 16, 24].map { |i| hex[i, 8].to_i(16) }
     end
 
     def ints_to_uuid(ints)
-      hex = ints.map { |n| n.to_s(16).rjust(8, '0') }.join
-      "#{hex[0,8]}-#{hex[8,4]}-#{hex[12,4]}-#{hex[16,4]}-#{hex[20,12]}"
+      hex = ints.map { |n| n.to_s(16).rjust(8, "0") }.join
+      "#{hex[0, 8]}-#{hex[8, 4]}-#{hex[12, 4]}-#{hex[16, 4]}-#{hex[20, 12]}"
     end
   end
 end

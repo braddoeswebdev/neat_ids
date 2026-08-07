@@ -13,6 +13,10 @@ class NeatIdsTest < ActiveSupport::TestCase
     assert_equal 24, NeatIds.minimum_length
   end
 
+  test "default salt" do
+    assert_equal "", NeatIds.salt
+  end
+
   test "can get Neat ID from original ID" do
     assert_equal users(:one).neat_id, User.neat_id(users(:one).id)
   end
@@ -119,6 +123,17 @@ class NeatIdsTest < ActiveSupport::TestCase
     assert slash.encode(1).start_with?("user/")
   end
 
+  test "can use a custom salt" do
+    default_encoder = NeatIds::NeatId.new(User, "user")
+    custom_encoder = NeatIds::NeatId.new(User, "user", salt: "truffle")
+
+    default = default_encoder.encode(1)
+    custom = custom_encoder.encode(1)
+
+    assert_not_equal default, custom
+    assert_equal default_encoder.decode(default), custom_encoder.decode(custom)
+  end
+
   test "checks for a valid id upon decoding" do
     prefix = NeatIds::NeatId.new(User, "user")
     sqids = Sqids.new(minimum_length: NeatIds.minimum_length, alphabet: NeatIds.alphabet)
@@ -152,6 +167,10 @@ class NeatIdsTest < ActiveSupport::TestCase
     assert_equal post, user.posts.find(post.to_param)
   end
 
+  test "can override salt on model" do
+    assert_equal "accountsabcd", Account._neat_id.salt
+  end
+
   test "decode with fallback false returns nil for regular ID" do
     assert_nil Team._neat_id.decode(1)
   end
@@ -182,6 +201,57 @@ class NeatIdsTest < ActiveSupport::TestCase
 
   test "calling to_param on non-persisted record" do
     assert_nil Post.new.to_param
+  end
+
+  test "helper for getting neat ID from belongs to models when associated model has neat ID" do
+    post = posts(:one)
+    assert_equal post.user_neat_id, post.user.neat_id
+  end
+
+  test "no helper for getting neat ID from belongs to models when associated model does not have neat ID" do
+    post = posts(:one)
+    assert_raises NoMethodError do
+      post.nonprefixed_item_neat_id
+    end
+  end
+
+  test "setter for using neat ID while creating models with mass assignment" do
+    post = Post.create!(user_neat_id: users(:two).neat_id)
+    assert_equal users(:two), post.user
+  end
+
+  test "no setter for using neat ID while creating models with mass assignment when associated model does not have neat ID" do
+    assert_raises ActiveModel::UnknownAttributeError do
+      Post.create!(user: users(:two), nonprefixed_item_neat_id: "abc123")
+    end
+  end
+
+  test "setter for belongs to models that have neat IDs" do
+    post = Post.new
+    post.user_neat_id = users(:two).neat_id
+    assert_equal users(:two), post.user
+  end
+
+  test "setter not created on models without has_neat_id" do
+    assert_raises NoMethodError do
+      NonprefixedItem.new.user_neat_id
+    end
+  end
+
+  test "setter not created on polymorphic belongs to models" do
+    assert_raises NoMethodError do
+      Tag.new.taggable_neat_id
+    end
+  end
+
+  test "can retrieve a decoded ID from a neat ID" do
+    user = users(:one)
+    assert_equal NeatIds.decode_neat_id(user.neat_id), user.id
+  end
+
+  test "decoded id returns actual id if passed a non-neat_id" do
+    user = users(:one)
+    assert_equal NeatIds.decode_neat_id(user.id), user.id
   end
 
   if NeatIds::Test.rails71_and_up?
@@ -233,6 +303,49 @@ class NeatIdsTest < ActiveSupport::TestCase
     end
   end
 
+  test "neat_ids on relation returns array of neat IDs" do
+    neat_ids = User.all.neat_ids
+    assert_equal 3, neat_ids.length
+    assert neat_ids.all? { |id| id.start_with?("user_") }
+  end
+
+  test "neat_ids on scoped relation" do
+    user = users(:one)
+    neat_ids = User.where(id: user.id).neat_ids
+    assert_equal [user.neat_id], neat_ids
+  end
+
+  test "neat_ids on has_many relation" do
+    user = users(:one)
+    post_neat_ids = user.posts.neat_ids
+    assert post_neat_ids.all? { |id| id.start_with?("post_") }
+  end
+
+  test "neat_ids on empty relation returns empty array" do
+    assert_equal [], User.where(id: -1).neat_ids
+  end
+
+  test "neat_ids on relation with override_find: false" do
+    neat_ids = Account.all.neat_ids
+    assert neat_ids.all? { |id| id.start_with?("acct_") }
+  end
+
+  test "neat_ids on scoped relation with override_find: false" do
+    account = accounts(:one)
+    neat_ids = Account.where(id: account.id).neat_ids
+    assert_equal [account.neat_id], neat_ids
+  end
+
+  test "neat_ids on has_many association with override_find: false" do
+    user = users(:one)
+    account_neat_ids = user.accounts.neat_ids
+    assert account_neat_ids.all? { |id| id.start_with?("acct_") }
+  end
+
+  test "neat_ids on empty relation with override_find: false" do
+    assert_equal [], Account.where(id: -1).neat_ids
+  end
+
   test "encode and decode UUIDs as neat_ids" do
     uuid = "123e4567-e89b-12d3-a456-426614174000"
     encoder = NeatIds::NeatId.new(User, "user")
@@ -240,6 +353,24 @@ class NeatIdsTest < ActiveSupport::TestCase
     assert neat_id.start_with?("user_")
     decoded = encoder.decode(neat_id)
     assert_equal uuid, decoded
+  end
+
+  test "sqids max_value is a fixed platform-independent constant" do
+    # The upstream sqids gem derives max_value from the machine word size
+    # (`0.size`), which on 32-bit ARM (e.g. Raspberry Pi 2) collapses to
+    # 2**30 - 1 = 1073741823. On that hardware, encoding a UUID whose 32-bit
+    # chunks exceed that limit raises "Encoding supports numbers between 0 and
+    # 1073741823". NeatIds pins max_value so IDs encode identically everywhere.
+    assert_equal 9007199254740991, Sqids.max_value # 2**53 - 1
+  end
+
+  test "encodes UUIDs whose integer chunks exceed the 32-bit limit" do
+    # Each 32-bit chunk of ffffffff-... is 4294967295, far above 1073741823.
+    uuid = "ffffffff-ffff-ffff-ffff-ffffffffffff"
+    encoder = NeatIds::NeatId.new(User, "user")
+    neat_id = encoder.encode(uuid)
+    assert neat_id.start_with?("user_")
+    assert_equal uuid, encoder.decode(neat_id)
   end
 
   test "encode and decode integer as neat_id" do
