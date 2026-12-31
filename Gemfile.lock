@@ -1,7 +1,7 @@
 PATH
   remote: .
   specs:
-    neat_ids (1.1.0)
+    neat_ids (1.1.1)
       rails (>= 6.0.0)
       sqids (~> 0.2.0)
 
