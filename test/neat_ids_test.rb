@@ -39,6 +39,25 @@ class NeatIdsTest < ActiveSupport::TestCase
     )
   end
 
+  test "decoding rejects a neat ID with the wrong prefix" do
+    assert_rejects_neat_id "tab_#{user_hash}"
+  end
+
+  test "decoding rejects a hash without a prefix" do
+    assert_rejects_neat_id user_hash
+  end
+
+  test "decoding rejects characters outside the alphabet" do
+    invalid = "user_#{user_hash.insert(10, "-")}"
+    assert_rejects_neat_id invalid
+    assert_nil NeatIds.find(invalid)
+  end
+
+  test "decoding with fallback returns the original value for invalid neat IDs" do
+    assert_equal "tab_#{user_hash}", User._neat_id.decode("tab_#{user_hash}", fallback: true)
+    assert_equal "user_abc-def", User._neat_id.decode("user_abc-def", fallback: true)
+  end
+
   test "has a Neat ID" do
     neat_id = users(:one).neat_id
     assert_not_nil neat_id
@@ -180,6 +199,14 @@ class NeatIdsTest < ActiveSupport::TestCase
     assert_equal team, Team.find(team.neat_id)
   end
 
+  test "disabled fallback allows finding several records and finding inside a scope" do
+    team, team2 = Team.order(:id).to_a
+    assert_equal [team, team2], Team.find(team.neat_id, team2.neat_id).sort_by(&:id)
+    assert_equal [team], Team.find([team.neat_id])
+    assert_equal team, Team.unscoped { Team.find(team.neat_id) }
+    assert_raises(NeatIds::Error) { Team.find(team.neat_id, team2.id) }
+  end
+
   test "disabled fallback raises an error if not neat_id" do
     assert_raises NeatIds::Error do
       Team.find(ActiveRecord::FixtureSet.identify(:one))
@@ -277,6 +304,21 @@ class NeatIdsTest < ActiveSupport::TestCase
       prefix_decoded = prefix.decode(first)
       assert_equal prefix_decoded, [1, 1]
     end
+
+    test "compound primary - rejects a hash with the wrong number of ids" do
+      prefix = NeatIds::NeatId.new(CompoundPrimaryItem, "compound")
+      assert_nil prefix.decode(prefix.encode(1))
+      assert_nil prefix.decode(prefix.encode([1, 1, 1]))
+    end
+  end
+
+  test "rejects a hash of several ids on a single column primary key" do
+    several = User._neat_id.encode([users(:one).id, users(:two).id])
+
+    assert_nil User.decode_neat_id(several)
+    assert_nil User.find_by_neat_id(several)
+    assert_raises(ActiveRecord::RecordNotFound) { User.find(several) }
+    refute User.exists?(several)
   end
 
   test "register_prefix adds the expected prefix and model" do
@@ -301,6 +343,26 @@ class NeatIdsTest < ActiveSupport::TestCase
         has_neat_id :user
       end
     end
+  end
+
+  test "register_prefix allows a reloaded model with the same name" do
+    reloaded = Class.new(ApplicationRecord) do
+      def self.name
+        "User"
+      end
+    end
+
+    NeatIds.register_prefix("user", model: reloaded)
+    assert_equal reloaded, NeatIds.models["user"]
+  ensure
+    NeatIds.models["user"] = User
+  end
+
+  test "register_prefix error names the model already using the prefix" do
+    error = assert_raises NeatIds::Error do
+      NeatIds.register_prefix("user", model: Account)
+    end
+    assert_equal "Prefix user already defined for model User", error.message
   end
 
   test "neat_ids on relation returns array of neat IDs" do
@@ -380,5 +442,109 @@ class NeatIdsTest < ActiveSupport::TestCase
     assert neat_id.start_with?("user_")
     decoded = encoder.decode(neat_id)
     assert_equal num, decoded
+  end
+
+  test "exists? with neat ID" do
+    user = users(:one)
+    assert User.exists?(user.neat_id)
+    refute User.exists?(User.neat_id(999_999))
+  end
+
+  test "exists? with neat ID on relations and associations" do
+    user = users(:one)
+    account = accounts(:one)
+    assert User.where(id: user.id).exists?(user.neat_id)
+    refute User.where.not(id: user.id).exists?(user.neat_id)
+    assert user.accounts.exists?(account.neat_id)
+    refute users(:two).accounts.exists?(account.neat_id)
+  end
+
+  test "exists? with regular IDs and conditions" do
+    user = users(:one)
+    assert User.exists?
+    assert User.exists?(user.id)
+    assert User.exists?(user.id.to_s)
+    assert User.exists?(id: user.id)
+    refute User.exists?(false)
+  end
+
+  test "exists? with fallback false rejects unprefixed strings" do
+    team = Team.find_by(id: ActiveRecord::FixtureSet.identify(:one))
+    assert Team.exists?(team.neat_id)
+    refute Team.exists?(team.id.to_s)
+    refute Team.exists?("garbage")
+  end
+
+  test "exists? with fallback false still accepts Integer IDs used by Rails internals" do
+    team = Team.find_by(id: ActiveRecord::FixtureSet.identify(:one))
+    assert Team.exists?(team.id)
+    assert Team.where(id: team.id).include?(team)
+  end
+
+  test "include? on unloaded association uses exists? with Integer IDs" do
+    user = users(:one)
+    assert user.posts.include?(user.posts.first)
+  end
+
+  test "exists? still decodes neat IDs with override_find: false" do
+    assert Account.exists?(accounts(:one).neat_id)
+  end
+
+  test "exists? is not overridden with override_exists: false" do
+    post = posts(:one)
+    refute Post.exists?(post.neat_id)
+    refute users(:one).posts.exists?(post.neat_id)
+    assert Post.exists?(post.id)
+  end
+
+  test "neat_ids on relations and associations accepts IDs" do
+    user = users(:one)
+    ids = [users(:one).id, users(:two).id]
+    assert_equal User.neat_ids(ids), User.where(id: user.id).neat_ids(ids)
+    assert_equal Post.neat_ids(ids), user.posts.neat_ids(ids)
+  end
+
+  test "belongs_to to a class that can't be loaded doesn't raise when defined" do
+    model = Class.new(ApplicationRecord) do
+      self.table_name = "posts"
+
+      def self.name
+        "MissingAssociationPost"
+      end
+
+      has_neat_id :missing_association_post
+      belongs_to :missing_thing, optional: true
+    end
+
+    refute model.new.respond_to?(:missing_thing_neat_id)
+  end
+
+  test "works with GlobalID" do
+    user = users(:one)
+    assert_equal user, GlobalID::Locator.locate(user.to_global_id)
+    assert_equal user, GlobalID::Locator.locate_signed(user.to_signed_global_id)
+  end
+
+  test "works with GlobalID when fallback is disabled" do
+    team = Team.find_by(id: ActiveRecord::FixtureSet.identify(:one))
+    team2 = Team.find_by(id: ActiveRecord::FixtureSet.identify(:two))
+    assert_equal team, GlobalID::Locator.locate(team.to_global_id)
+    assert_equal team, GlobalID::Locator.locate_signed(team.to_signed_global_id)
+    assert_equal [team, team2], GlobalID::Locator.locate_many([team.to_global_id, team2.to_global_id])
+    assert_equal [team], GlobalID::Locator.locate_many([team.to_global_id], ignore_missing: true)
+  end
+
+  private
+
+  def user_hash
+    users(:one).neat_id.delete_prefix("user_")
+  end
+
+  def assert_rejects_neat_id(id)
+    assert_nil User.decode_neat_id(id)
+    assert_nil User.find_by_neat_id(id)
+    refute User.exists?(id)
+    assert_raises(ActiveRecord::RecordNotFound) { User.find(id) }
+    assert_raises(ActiveRecord::RecordNotFound) { User.find_by_neat_id!(id) }
   end
 end

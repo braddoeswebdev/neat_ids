@@ -53,10 +53,24 @@ module NeatIds
 
   def self.register_prefix(prefix, model:)
     if (existing_model = NeatIds.models[prefix]) && existing_model.name != model.name
-      raise Error, "Prefix #{prefix} already defined for model #{existing_model.name}"
+      raise Error, "Prefix #{prefix} already defined for model #{existing_model}"
     end
 
     NeatIds.models[prefix] = model
+  end
+
+  # Rails can call `find` again on a relation with IDs we already decoded, and GlobalID calls it with regular IDs.
+  # Only the same IDs for the same model are let through, so other lookups in callbacks still reject regular IDs
+  def self.with_decoded_ids(model, ids)
+    previous = Thread.current[:neat_ids_decoded]
+    Thread.current[:neat_ids_decoded] = [model, ids]
+    yield
+  ensure
+    Thread.current[:neat_ids_decoded] = previous
+  end
+
+  def self.decoded_ids?(model, ids)
+    Thread.current[:neat_ids_decoded] == [model, ids]
   end
 
   # Adds `has_neat_id` method
@@ -66,15 +80,17 @@ module NeatIds
     included do
       class_attribute :_neat_id
       class_attribute :_neat_id_fallback
+      class_attribute :_neat_id_override_exists
     end
 
     class_methods do
-      def has_neat_id(prefix, override_find: true, override_param: true, fallback: true, **options)
+      def has_neat_id(prefix, override_find: true, override_param: true, override_exists: true, fallback: true, **options)
         include Attribute
         include Finder if override_find
         include ToParam if override_param
         self._neat_id = NeatId.new(self, prefix, **options)
         self._neat_id_fallback = fallback
+        self._neat_id_override_exists = override_exists
 
         # Register with NeatIds to support NeatIds#find
         NeatIds.register_prefix(prefix.to_s, model: self)
@@ -82,14 +98,32 @@ module NeatIds
     end
   end
 
+  # Decodes neat IDs passed to `exists?` unless disabled with `override_exists: false`
+  module Exists
+    # Only Strings are decoded. Rails calls exists? internally with Integer IDs and conditions, so those pass through
+    def exists?(conditions = :none)
+      return super unless _neat_id_override_exists && _neat_id.present? && conditions.is_a?(String)
+
+      id = _neat_id.decode(conditions, fallback: _neat_id_fallback)
+      id.nil? ? false : super(id)
+    end
+  end
+
   # Included when a module uses `has_neat_id`
   module Attribute
     extend ActiveSupport::Concern
 
+    included do
+      extend Exists
+    end
+
     # Methods added to relations and has_many associations
     module RelationMethods
-      def neat_ids
-        klass.neat_ids(pluck(:id))
+      include Exists
+
+      # Without arguments, returns prefix IDs for the records in the relation
+      def neat_ids(ids = nil)
+        klass.neat_ids(ids || pluck(:id))
       end
     end
 
@@ -139,8 +173,10 @@ module NeatIds
 
     class_methods do
       def find(*ids)
-        # Skip if model doesn't use prefixed ids
-        return super if _neat_id.blank?
+        model = is_a?(Class) ? self : klass
+
+        # Skip if model doesn't use neat ids
+        return super if _neat_id.blank? || NeatIds.decoded_ids?(model, ids)
 
         neat_ids = ids.flatten.map do |id|
           neat_id = _neat_id.decode(id, fallback: _neat_id_fallback)
@@ -149,34 +185,37 @@ module NeatIds
         end
         neat_ids = [neat_ids] if ids.first.is_a?(Array)
 
-        super(*neat_ids)
+        NeatIds.with_decoded_ids(model, neat_ids) { super(*neat_ids) }
       end
 
       def relation
         super.tap { |r| r.extend ClassMethods, Attribute::RelationMethods }
       end
 
-      def belongs_to(*args, **options, &block)
-        association = super
+      def belongs_to(name, *args, **options, &block)
+        super
 
-        name = args.first
-        reflection = association[name] || association[name.to_s]
+        reflection = reflect_on_association(name)
+        return if reflection.polymorphic?
 
-        return association if reflection.polymorphic?
-        return association if reflection.klass._neat_id.blank?
+        # Skip helpers if the associated class can't be loaded yet, so Rails only raises when the association is used
+        klass = begin
+          reflection.klass
+        rescue NameError
+          nil
+        end
+        return if klass.nil? || klass._neat_id.blank?
 
         generated_association_methods.class_eval <<-CODE, __FILE__, __LINE__ + 1
           def #{name}_neat_id
-            #{reflection.klass}._neat_id.encode(#{reflection.foreign_key})
+            #{klass}._neat_id.encode(#{reflection.foreign_key})
           end
 
           def #{name}_neat_id=(neat_id)
-            decoded_id = #{reflection.klass}._neat_id.decode(neat_id, fallback: #{reflection.klass}._neat_id_fallback)
+            decoded_id = #{klass}._neat_id.decode(neat_id, fallback: #{klass}._neat_id_fallback)
             send("#{reflection.foreign_key}=", decoded_id)
           end
         CODE
-
-        association
       end
 
       def has_many(*args, &block)
@@ -184,6 +223,27 @@ module NeatIds
         options[:extend] = Array(options[:extend]).push(ClassMethods, Attribute::RelationMethods)
         super(*args, **options, &block)
       end
+    end
+  end
+
+  # GlobalID finds records by regular IDs, which `find` rejects with `fallback: false`
+  module GlobalIDLocator
+    def locate(gid, *)
+      return super unless rejects_regular_ids?(gid.model_class)
+
+      NeatIds.with_decoded_ids(gid.model_class, [gid.model_id]) { super }
+    end
+
+    private
+
+    def find_records(model_class, ids, options)
+      return super unless rejects_regular_ids?(model_class)
+
+      NeatIds.with_decoded_ids(model_class, [ids]) { super }
+    end
+
+    def rejects_regular_ids?(model_class)
+      model_class < Finder && !model_class._neat_id_fallback
     end
   end
 

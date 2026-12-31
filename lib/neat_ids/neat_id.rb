@@ -5,6 +5,7 @@ module NeatIds
     TOKEN = 123
 
     def initialize(model, prefix, min_length: NeatIds.minimum_length, alphabet: NeatIds.alphabet, delimiter: NeatIds.delimiter, salt: NeatIds.salt, **options)
+      @model = model
       @prefix = prefix.to_s
       @delimiter = delimiter.to_s
       @salt = "#{model.table_name}#{salt}"
@@ -22,7 +23,11 @@ module NeatIds
 
     def decode(id, fallback: false)
       fallback_value = fallback ? id : nil
-      _, id_without_prefix = NeatIds.split_id(id, @delimiter)
+      prefix, id_without_prefix = NeatIds.split_id(id, @delimiter)
+
+      # Reject IDs whose prefix isn't ours, even if the hash would decode
+      return fallback_value unless prefix == @prefix
+
       decoded_hashid = @sqids.decode(id_without_prefix)
 
       if !valid?(decoded_hashid)
@@ -57,8 +62,23 @@ module NeatIds
       chars.join
     end
 
+    # The number of IDs must match the primary key, so a hash of several IDs
+    # can't be used on a single column primary key (and vice versa). UUIDs are
+    # the exception: they encode as TOKEN plus four 32-bit integer chunks.
     def valid?(decoded_hashid)
-      decoded_hashid.size >= 2 && decoded_hashid.first == TOKEN
+      return false unless decoded_hashid.first == TOKEN
+
+      ids = decoded_hashid.drop(1)
+      ids.size == primary_key_size || uuid_ids?(ids)
+    end
+
+    def uuid_ids?(ids)
+      ids.size == 4 && ids.all? { |n| n.is_a?(Integer) && n >= 0 && n <= 0xFFFFFFFF }
+    end
+
+    # Read lazily since the primary key isn't known when `has_neat_id` is called
+    def primary_key_size
+      Array.wrap(@model.primary_key).size
     end
 
     def uuid?(id)

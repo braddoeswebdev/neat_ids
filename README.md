@@ -4,7 +4,6 @@ Generate neat, Stripe-style prefixed IDs for your models with [Sqids](https://sq
 Heavily inspired by [`prefixed_ids`](https://github.com/excid3/prefixed_ids)
 
 ## Usage
-How to use my plugin.
 
 ## Installation
 Add this line to your application's Gemfile:
@@ -80,11 +79,11 @@ end
 ```
 
 > [!NOTE]
-> If you're aiming to masking primary key ID for security reasons, make sure to use `find_by_neat_id`.
+> If you're aiming to masking primary key ID for security reasons, make sure to use `find_by_neat_id` and [add a salt](#salt). Prefix IDs are not a replacement for authorization, so always scope lookups to records the user is allowed to access.
 
 ### Find Any Model By Neat ID
 
-Imagine you have a Neat ID but you don't know which model it belongs to:
+Without a salt, anyone can decode your Neat IDs since they're only based on the table name. Adding a secret salt makes them much harder to decode or guess, but this is obfuscation, not encryption.
 
 ```ruby
 NeatIds.find("user_5vJjbzXq9KrLEMm3")
@@ -115,4 +114,5 @@ Bug reports and pull requests are welcome on GitHub at https://github.com/braddo
 Contributors are expected to adhere to the [code of conduct](https://github.com/braddoeswebdev/neat_ids/blob/master/CODE_OF_CONDUCT.md).
 
 ## License
+
 The gem is available as open source under the terms of the [MIT License](https://opensource.org/licenses/MIT).
